@@ -4,7 +4,7 @@
 Personal Telegram bot: send a video link, get the video back as a file.
 
 Modes
-  MODE=polling   (default) long polling; no public URL needed.
+  MODE=polling   long polling; no public URL needed.
   MODE=webhook   small HTTP server; the host wakes on Telegram's POST.
 
 Env
@@ -15,7 +15,10 @@ Env
   ALLOWED_IDS      comma separated Telegram user ids allowed to use the bot
   PORT             webhook port                           (default: $PORT or 10000)
   MAX_MB           hard cap for a download in MB          (default: 49)
+  CACHE_MB         disk kept for instant re-send          (default: 200)
   COOKIES_FILE     optional Netscape cookies.txt for sites that need a login
+  COOKIES_TEXT     same, given as text; only used when ENABLE_COOKIES=1
+  ENABLE_COOKIES   "1" to actually pass cookies to yt-dlp (default: off)
   TIKTOK_FALLBACK  "1" to resolve TikTok links through tikwm when yt-dlp is blocked
   WORK_DIR         scratch dir                            (default: /tmp/tgbot)
   API_BASE         override for tests (default https://api.telegram.org)
@@ -40,9 +43,12 @@ MODE = os.environ.get("MODE", "polling").strip().lower()
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
 WORK_DIR = os.environ.get("WORK_DIR", "/tmp/tgbot")
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()
+COOKIES_TEXT = os.environ.get("COOKIES_TEXT", "").strip()
+ENABLE_COOKIES = os.environ.get("ENABLE_COOKIES", "0") == "1"
 TIKTOK_FALLBACK = os.environ.get("TIKTOK_FALLBACK", "1") == "1"
 
 MAX_MB = float(os.environ.get("MAX_MB", "49"))
+CACHE_MB = float(os.environ.get("CACHE_MB", "200"))
 CAP_BYTES = int(MAX_MB * 1024 * 1024)
 HARD_CAP_BYTES = int(MAX_MB * 1024 * 1024 * 1.35)  # kill the download well before the disk fills
 TG_LIMIT = 50 * 1024 * 1024  # Bot API upload limit
@@ -50,19 +56,41 @@ TG_LIMIT = 50 * 1024 * 1024  # Bot API upload limit
 SECRET = os.environ.get("WEBHOOK_SECRET") or hashlib.sha256(TOKEN.encode()).hexdigest()[:24]
 ALLOWED = {int(x) for x in re.findall(r"\d+", os.environ.get("ALLOWED_IDS", ""))}
 OWNER_FILE = os.path.join(WORK_DIR, "owner.json")
+HISTORY_FILE = os.path.join(WORK_DIR, "history.json")
+CACHE_DIR = os.path.join(WORK_DIR, "cache")
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
+NUM_RE = re.compile(r"^[0-9\u0660-\u0669]{1,3}$")
 JOB_LOCK = threading.Lock()
+HIST_LOCK = threading.Lock()
+HISTORY_LIMIT = 20
+STARTED_AT = time.time()
+BOT_USERNAME = ""
+
+ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 START_TEXT = (
     "ابعتلي أي لينك فيديو وأنا أنزّله وأبعتهولك كملف.\n"
     "الحد الأقصى ٥٠ ميجا (حد تليجرام للبوت).\n"
-    "شغال مع يوتيوب وأرشيف الإنترنت وتيك توك وأي موقع بيدعمه yt-dlp."
+    "\n"
+    "شغال مع:\n"
+    "• تيك توك (vt.tiktok.com)\n"
+    "• إنستجرام — الحسابات العامة بس\n"
+    "• أرشيف الإنترنت (archive.org)\n"
+    "• أي لينك mp4 مباشر\n"
+    "\n"
+    "⚠️ يوتيوب مش مدعوم حاليًا — بيطلب تسجيل دخول من السيرفر، "
+    "فمش هينفع أنزّله لحد ما نظبطه.\n"
+    "\n"
+    "/history — آخر ٢٠ تحميل، وابعت رقم أي واحدة ترجعلك تاني."
 )
 HELP_TEXT = (
     "طريقة الاستخدام:\n"
     "• ابعت لينك لوحده وأنا أرجّع الفيديو كملف.\n"
-    "• /id لعرض رقم حسابك (للتقييد).\n"
+    "• /history لعرض آخر ٢٠ تحميل.\n"
+    "• ابعت رقم من قائمة /history وأنا أرجّعلك الملف تاني "
+    "(لو مش موجود على السيرفر هعيد تنزيله من اللينك الأصلي).\n"
+    "• /id لعرض رقم حسابك.\n"
     "• الفيديوهات الأكبر من ٥٠ ميجا مش هتتبعت — هقولك حجمها بالظبط."
 )
 
@@ -119,12 +147,127 @@ def is_allowed(user_id):
         return True
 
 
+# ---------------------------------------------------------------- history
+def _hist_read():
+    try:
+        with open(HISTORY_FILE) as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            data = data.get("items") or []
+        return [e for e in data if isinstance(e, dict)]
+    except (OSError, ValueError):
+        return []
+
+
+def _hist_write(items):
+    os.makedirs(WORK_DIR, exist_ok=True)
+    tmp = HISTORY_FILE + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(items[-HISTORY_LIMIT:], fh, ensure_ascii=False)
+    os.replace(tmp, HISTORY_FILE)
+
+
+def hist_add(url, title, size, source, cache_path=None):
+    with HIST_LOCK:
+        items = _hist_read()
+        next_id = max([int(e.get("id") or 0) for e in items] + [0]) + 1
+        items.append({
+            "id": next_id,
+            "url": url,
+            "title": title or "",
+            "size": int(size or 0),
+            "source": source or "",
+            "ts": int(time.time()),
+            "cache": os.path.basename(cache_path) if cache_path else "",
+        })
+        _hist_write(items)
+        return items[-1]
+
+
+def hist_find(entry_id):
+    for e in _hist_read():
+        if int(e.get("id") or 0) == int(entry_id):
+            return e
+    return None
+
+
+def hist_text():
+    items = _hist_read()
+    if not items:
+        return ("مفيش تحميلات لسه. ابعتلي أول لينك وأنا أبدأ أسجّلهم هنا.")
+    lines = ["آخر التحميلات:"]
+    for e in reversed(items):
+        when = time.strftime("%d/%m %H:%M", time.localtime(e.get("ts") or 0))
+        title = (e.get("title") or "").strip() or e.get("url") or "فيديو"
+        if len(title) > 45:
+            title = title[:45] + "…"
+        bits = [title]
+        src = e.get("source")
+        if src:
+            bits.append(src)
+        if e.get("size"):
+            bits.append(human(e["size"]))
+        bits.append(when)
+        lines.append(f"{e.get('id')}) " + " · ".join(bits))
+    lines.append("")
+    lines.append("ابعت رقم أي واحدة وأنا أبعتهالك تاني.")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- cache
+def cache_keep(path):
+    """Move a finished file into the small cache so a later /history re-send is instant."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        dest = os.path.join(CACHE_DIR, os.path.basename(path))
+        if os.path.abspath(dest) != os.path.abspath(path):
+            shutil.move(path, dest)
+        _cache_trim()
+        return dest
+    except OSError:
+        return path
+
+
+def _cache_trim():
+    try:
+        files = [os.path.join(CACHE_DIR, f) for f in os.listdir(CACHE_DIR)]
+        files = [(os.path.getmtime(f), os.path.getsize(f), f) for f in files
+                 if os.path.isfile(f)]
+    except OSError:
+        return
+    total = sum(f[1] for f in files)
+    for _mtime, size, path in sorted(files):
+        if total <= CACHE_MB * 1024 * 1024:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------- yt-dlp
+def cookies_path():
+    """Cookies are off unless ENABLE_COOKIES=1; the code stays ready for YouTube later."""
+    if not ENABLE_COOKIES:
+        return None
+    if COOKIES_TEXT:
+        os.makedirs(WORK_DIR, exist_ok=True)
+        path = os.path.join(WORK_DIR, "cookies.txt")
+        with open(path, "w") as fh:
+            fh.write(COOKIES_TEXT if COOKIES_TEXT.endswith("\n") else COOKIES_TEXT + "\n")
+        return path
+    if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+        return COOKIES_FILE
+    return None
+
+
 def ytdlp_base():
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings",
            "--no-progress", "--newline", "--restrict-filenames"]
-    if COOKIES_FILE and os.path.exists(COOKIES_FILE):
-        cmd += ["--cookies", COOKIES_FILE]
+    ck = cookies_path()
+    if ck:
+        cmd += ["--cookies", ck]
     return cmd
 
 
@@ -155,6 +298,38 @@ def _size_of(fmt):
     return None
 
 
+def codec_rank(vcodec):
+    """Telegram plays h264 inline; vp9/av1 inside mp4 often fail or show as a file."""
+    v = (vcodec or "").lower()
+    if v.startswith("avc") or "h264" in v:
+        return 3
+    if v.startswith(("hev1", "hvc1", "h265", "hevc")):
+        return 2
+    if v.startswith(("vp9", "vp09", "vp8", "av01", "av1")):
+        return 0
+    return 1
+
+
+def ext_rank(ext):
+    """mp4 first (archive.org also offers ogv, which Telegram will not play inline)."""
+    e = (ext or "").lower()
+    if e == "mp4":
+        return 3
+    if e in ("mov", "m4v"):
+        return 2
+    if e == "webm":
+        return 1
+    if e in ("ogv", "ogg"):
+        return 0
+    return 1
+
+
+def _pick(fmt_list):
+    """Highest (codec, container, height, bitrate). h264 wins over a taller vp9 stream."""
+    return max(fmt_list, key=lambda f: (codec_rank(f.get("vcodec")), ext_rank(f.get("ext")),
+                                        f.get("height") or 0, f.get("tbr") or 0))
+
+
 def choose_format(info):
     """Pick the best format that should fit under the cap. Returns (selector, est_bytes)."""
     duration = info.get("duration") or 0
@@ -182,9 +357,8 @@ def choose_format(info):
     fitting = [(est(f), f) for f in progressive]
     fitting = [(s, f) for s, f in fitting if s and s <= CAP_BYTES]
     if fitting:
-        fitting.sort(key=lambda x: (x[1].get("height") or 0, x[1].get("tbr") or 0))
-        size, best = fitting[-1]
-        return str(best["format_id"]), size
+        best = _pick([f for _s, f in fitting])
+        return str(best["format_id"]), est(best)
 
     # 2. best video-only + best audio-only
     video = [(est(f), f) for f in formats if has_video(f) and not has_audio(f)]
@@ -192,10 +366,11 @@ def choose_format(info):
     audio = [(est(f), f) for f in formats if has_audio(f) and not has_video(f)]
     audio = [(s, f) for s, f in audio if s and s <= CAP_BYTES * 0.2]
     if video and audio:
-        video.sort(key=lambda x: (x[1].get("height") or 0, x[1].get("tbr") or 0))
-        audio.sort(key=lambda x: (x[1].get("abr") or x[1].get("tbr") or 0))
-        vsize, v = video[-1]
-        asize, a = audio[-1]
+        v = _pick([f for _s, f in video])
+        a = max([f for _s, f in audio],
+                key=lambda f: (f.get("abr") or f.get("tbr") or 0))
+        vsize = dict((str(f["format_id"]), s) for s, f in video)[str(v["format_id"])]
+        asize = dict((str(f["format_id"]), s) for s, f in audio)[str(a["format_id"])]
         return f"{v['format_id']}+{a['format_id']}", vsize + asize
 
     # 3. nothing fits: report the smallest size we know so the user hears a real number
@@ -280,14 +455,92 @@ def tiktok_download(url, workdir):
                     os.remove(path)
                     raise RuntimeError("too_big")
                 fh.write(chunk)
-    return path
+    return path, title
 
 
-# ---------------------------------------------------------------- job
+# ---------------------------------------------------------------- helpers
 def human(nbytes):
     return f"{nbytes / 1048576:.1f} ميجا"
 
 
+def source_of(url):
+    u = url.lower()
+    if "tiktok.com" in u:
+        return "تيك توك"
+    if "instagram.com" in u or "instagr.am" in u:
+        return "إنستجرام"
+    if "archive.org" in u:
+        return "أرشيف الإنترنت"
+    if "youtube.com" in u or "youtu.be" in u:
+        return "يوتيوب"
+    if re.search(r"\.(mp4|m4v|mov|webm)(\?|$)", u):
+        return "لينك مباشر"
+    return "لينك"
+
+
+def is_youtube(url):
+    u = url.lower()
+    return "youtube.com" in u or "youtu.be" in u
+
+
+def fetch(url, workdir):
+    """Download one link. Returns (path, title)."""
+    is_tiktok = "tiktok.com" in url.lower()
+    if is_tiktok and TIKTOK_FALLBACK:
+        try:
+            return tiktok_download(url, workdir)
+        except Exception as exc:  # noqa: BLE001 - fall through to yt-dlp
+            print(f"tikwm failed ({exc}); trying yt-dlp", flush=True)
+    info = probe(url)
+    title = (info.get("title") or "").strip()
+    selector, est = choose_format(info)
+    if selector is None:
+        raise SizeError(est)
+    return download(url, workdir, selector), title
+
+
+class SizeError(Exception):
+    def __init__(self, est=None):
+        super().__init__("too_big")
+        self.est = est
+
+
+def deliver(chat_id, path, caption, url, source):
+    """Send the file and record it in the history."""
+    size = os.path.getsize(path)
+    res = send_file(chat_id, path, caption)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("description") or "send failed")
+    cached = cache_keep(path)
+    hist_add(url, caption or os.path.splitext(os.path.basename(cached))[0], size, source, cached)
+    print(f"sent {size} bytes to chat {chat_id}", flush=True)
+
+
+def error_text(exc):
+    err = str(exc)
+    if isinstance(exc, SizeError):
+        if exc.est:
+            return (f"الفيديو حجمه حوالي {human(exc.est)} — أكبر من حد تليجرام "
+                    f"للبوت (٥٠ ميجا). مش هينفع أبعته.")
+        return "الفيديو أكبر من حد تليجرام للبوت (٥٠ ميجا). مش هينفع أبعته."
+    if err == "youtube not supported":
+        return ("يوتيوب مش مدعوم حاليًا — بيطلب تسجيل دخول من السيرفر. "
+                "لينكات تيك توك أو إنستجرام أو mp4 مباشر شغالة.")
+    if err == "too_big":
+        return f"الفيديو أكبر من {MAX_MB:g} ميجا، فمش هينفع أبعته على تليجرام."
+    if err == "timeout":
+        return "التحميل خد وقت أطول من المسموح. جرّب لينك تاني أو فيديو أقصر."
+    if "sign in to confirm" in err.lower():
+        return ("الموقع بيرفض التحميل من السيرفر (بيطلب تسجيل دخول). "
+                "لو يوتيوب، فهو مش مدعوم حاليًا.")
+    if "private" in err.lower() or "login" in err.lower():
+        return "الفيديو ده خاص أو محتاج تسجيل دخول، فمش قادر أوصله."
+    if "tiktok resolve failed" in err.lower():
+        return "تيك توك رافض اللينك ده دلوقتي. جرّب تاني بعد شوية."
+    return "مش عارف أنزّل اللينك ده. تأكيد إنه شغال ومش خاص، وابعتلي تاني."
+
+
+# ---------------------------------------------------------------- jobs
 def process(chat_id, message_id, url):
     with JOB_LOCK:  # one download at a time keeps a small host alive
         workdir = os.path.join(WORK_DIR, f"job_{chat_id}_{message_id}")
@@ -296,69 +549,70 @@ def process(chat_id, message_id, url):
         status = say(chat_id, "بنزّل…", reply_to=message_id)
         status_id = (status.get("result") or {}).get("message_id")
         try:
-            is_tiktok = "tiktok.com" in url.lower()
-            path, title = None, ""
-
-            if is_tiktok and TIKTOK_FALLBACK:
-                try:
-                    path = tiktok_download(url, workdir)
-                except Exception:
-                    path = None
-
-            if path is None:
-                info = probe(url)
-                title = (info.get("title") or "").strip()
-                selector, est = choose_format(info)
-                if selector is None:
-                    if est:
-                        text = (f"الفيديو حجمه حوالي {human(est)} — أكبر من حد تليجرام "
-                                f"للبوت (٥٠ ميجا). مش هينفع أبعته.")
-                    else:
-                        text = "الفيديو أكبر من حد تليجرام للبوت (٥٠ ميجا). مش هينفع أبعته."
-                    if status_id:
-                        edit(chat_id, status_id, text)
-                    else:
-                        say(chat_id, text)
-                    return
-                path = download(url, workdir, selector)
-
+            if is_youtube(url):
+                raise RuntimeError("youtube not supported")
+            path, title = fetch(url, workdir)
             size = os.path.getsize(path)
             if size > TG_LIMIT:
-                text = (f"نزّلته بس حجمه {human(size)} — أكبر من حد تليجرام للبوت (٥٠ ميجا). "
-                        f"مش هينفع أبعته.")
-                if status_id:
-                    edit(chat_id, status_id, text)
-                else:
-                    say(chat_id, text)
-                return
-
+                raise SizeError(size)
             if size < 1024:
                 raise RuntimeError("empty file")
-
-            caption = title[:200] if title else ""
-            res = send_file(chat_id, path, caption)
-            if not res.get("ok"):
-                raise RuntimeError(res.get("description") or "send failed")
-            print(f"sent {size} bytes to chat {chat_id}", flush=True)
+            deliver(chat_id, path, title, url, source_of(url))
             if status_id:
                 try:
                     api("deleteMessage", chat_id=chat_id, message_id=status_id)
                 except Exception:
                     pass
         except Exception as exc:  # noqa: BLE001 - the user gets a plain answer
-            traceback.print_exc()
-            err = str(exc)
-            if err == "too_big":
-                text = f"الفيديو أكبر من {MAX_MB:g} ميجا، فمش هينفع أبعته على تليجرام."
-            elif err == "timeout":
-                text = "التحميل خد وقت أطول من المسموح. جرّب لينك تاني أو فيديو أقصر."
-            elif "sign in to confirm" in err.lower():
-                text = ("يوتيوب بيرفض التحميل من السيرفر (بيطلب تسجيل دخول). "
-                        "اللينك ده محتاج كوكيز من حساب جوجل أو تشغيل البوت على جهازك.")
-            elif "private" in err.lower() or "login" in err.lower():
-                text = "الفيديو ده خاص أو محتاج تسجيل دخول، فمش قادر أوصله."
+            if str(exc) != "youtube not supported":
+                traceback.print_exc()
+            text = error_text(exc)
+            if status_id:
+                edit(chat_id, status_id, text)
             else:
-                text = "مش عارف أنزّل اللينك ده. تأكيد إنه شغال ومش خاص، وابعتلي تاني."
+                say(chat_id, text)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+
+def resend(chat_id, message_id, entry):
+    """Re-send one history entry, from the cache if the file is still here."""
+    with JOB_LOCK:
+        cached = entry.get("cache") or ""
+        path = os.path.join(CACHE_DIR, cached) if cached else ""
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            try:
+                res = send_file(chat_id, path, entry.get("title") or "")
+                if res.get("ok"):
+                    return
+            except OSError:
+                pass
+        url = entry.get("url") or ""
+        if not url:
+            say(chat_id, "اللينك الأصلي مش محفوظ، فمش قادر أرجّعه.", reply_to=message_id)
+            return
+        status = say(chat_id,
+                     "الملف مش موجود على السيرفر (النسخة المجانية بتفضّي الملفات)، "
+                     "فبعيد تنزيله من اللينك الأصلي…",
+                     reply_to=message_id)
+        status_id = (status.get("result") or {}).get("message_id")
+        workdir = os.path.join(WORK_DIR, f"resend_{chat_id}_{message_id}")
+        shutil.rmtree(workdir, ignore_errors=True)
+        os.makedirs(workdir, exist_ok=True)
+        try:
+            path, title = fetch(url, workdir)
+            size = os.path.getsize(path)
+            if size > TG_LIMIT:
+                raise SizeError(size)
+            deliver(chat_id, path, title or entry.get("title") or "", url, source_of(url))
+            if status_id:
+                try:
+                    api("deleteMessage", chat_id=chat_id, message_id=status_id)
+                except Exception:
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            text = "اللينك الأصلي مش راضي ينزّل تاني. " + error_text(exc)
             if status_id:
                 edit(chat_id, status_id, text)
             else:
@@ -390,9 +644,25 @@ def handle_update(update):
     if text.startswith("/help"):
         say(chat_id, HELP_TEXT)
         return
+    if text.startswith("/history") or text.startswith("/hist"):
+        if not is_allowed(user_id):
+            say(chat_id, "البوت ده شخصي.")
+            return
+        say(chat_id, hist_text())
+        return
 
     if not is_allowed(user_id):
         say(chat_id, "البوت ده شخصي.")
+        return
+
+    # a bare number: re-send that history entry
+    if NUM_RE.match(text):
+        entry = hist_find(int(text.translate(ARABIC_DIGITS)))
+        if not entry:
+            say(chat_id, f"مفيش تحميل بالرقم {text} في /history.", reply_to=message_id)
+            return
+        threading.Thread(target=resend, args=(chat_id, message_id, entry),
+                         daemon=True).start()
         return
 
     found = URL_RE.search(text)
@@ -433,31 +703,41 @@ def run_webhook():
     path = f"/hook/{SECRET}"
 
     class Handler(BaseHTTPRequestHandler):
+        def _text(self, body, code=200, ctype="text/plain; charset=utf-8"):
+            raw = body.encode() if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_POST(self):  # noqa: N802
             if self.path != path:
-                self.send_response(404)
-                self.end_headers()
+                self._text("not found", 404)
                 return
             if self.headers.get("X-Telegram-Bot-Api-Secret-Token") != SECRET:
-                self.send_response(403)
-                self.end_headers()
+                self._text("forbidden", 403)
                 return
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length)
-            self.send_response(200)
-            self.send_header("Content-Length", "2")
-            self.end_headers()
-            self.wfile.write(b"ok")
+            self._text("ok")
             try:
                 handle_update(json.loads(body.decode("utf-8")))
             except Exception as exc:  # noqa: BLE001
                 print("handler error:", exc, flush=True)
 
         def do_GET(self):  # noqa: N802
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.end_headers()
-            self.wfile.write("ok".encode())
+            if self.path.split("?")[0] in ("/health", "/healthz", "/"):
+                self._text(json.dumps({
+                    "ok": True,
+                    "bot": BOT_USERNAME,
+                    "mode": MODE,
+                    "uptime_s": int(time.time() - STARTED_AT),
+                    "history": len(_hist_read()),
+                    "cache_files": len(os.listdir(CACHE_DIR)) if os.path.isdir(CACHE_DIR) else 0,
+                }), 200, "application/json")
+                return
+            self._text("ok")
 
         def log_message(self, *_args):
             pass
@@ -471,6 +751,7 @@ def run_webhook():
 
 
 def main():
+    global BOT_USERNAME
     if not TOKEN:
         sys.exit("BOT_TOKEN is not set")
     os.makedirs(WORK_DIR, exist_ok=True)
@@ -482,7 +763,8 @@ def main():
         if MODE != "webhook":
             sys.exit(f"bad token: {me.get('description')}")
     else:
-        print("bot:", me["result"].get("username"), flush=True)
+        BOT_USERNAME = me["result"].get("username") or ""
+        print("bot:", BOT_USERNAME, flush=True)
     if MODE == "webhook":
         run_webhook()
     else:
