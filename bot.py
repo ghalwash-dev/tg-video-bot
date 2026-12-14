@@ -98,11 +98,21 @@ HELP_TEXT = (
 # ---------------------------------------------------------------- Telegram API
 def api(method, _files=None, _timeout=60, **params):
     url = f"{API_BASE}/bot{TOKEN}/{method}"
-    r = requests.post(url, data=params, files=_files, timeout=_timeout)
-    try:
-        return r.json()
-    except ValueError:
-        return {"ok": False, "description": f"HTTP {r.status_code}"}
+    last = "no attempt"
+    for attempt in (1, 2):
+        try:
+            r = requests.post(url, data=params, files=_files, timeout=_timeout)
+            try:
+                return r.json()
+            except ValueError:
+                return {"ok": False, "description": f"HTTP {r.status_code}"}
+        except requests.RequestException as exc:
+            last = str(exc)
+            print(f"api {method} attempt {attempt} failed: {exc}", flush=True)
+            if _files is not None:
+                break  # a file handle is already consumed; retrying would send nothing
+            time.sleep(2)
+    return {"ok": False, "description": f"network: {last}"}
 
 
 def say(chat_id, text, reply_to=None):
@@ -769,13 +779,17 @@ def offer(chat_id, message_id, url):
     markup = {"inline_keyboard": rows}
     thumb = meta.get("thumb") or ""
     if thumb:
-        params = {"chat_id": chat_id, "photo": thumb,
+        try:
+            params = {"chat_id": chat_id, "photo": thumb,
                   "caption": caption_text(meta)[:1000],
                   "reply_markup": json.dumps(markup)}
-        res = api("sendPhoto", reply_to_message_id=message_id or 0, **params) if message_id else {"ok": False}
-        if not res.get("ok"):
-            # a reply target that no longer exists must not cost us the picture
-            res = api("sendPhoto", **params)
+            res = api("sendPhoto", reply_to_message_id=message_id or 0, **params) if message_id else {"ok": False}
+            if not res.get("ok"):
+                # a reply target that no longer exists must not cost us the picture
+                res = api("sendPhoto", **params)
+        except Exception as exc:  # noqa: BLE001
+            print("sendPhoto crashed:", exc, flush=True)
+            res = {"ok": False}
         if res.get("ok"):
             print("photo card sent", flush=True)
             if status_id:
