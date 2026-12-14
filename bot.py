@@ -777,6 +777,7 @@ def offer(chat_id, message_id, url):
             # a reply target that no longer exists must not cost us the picture
             res = api("sendPhoto", **params)
         if res.get("ok"):
+            print("photo card sent", flush=True)
             if status_id:
                 api("deleteMessage", chat_id=chat_id, message_id=status_id)
             return
