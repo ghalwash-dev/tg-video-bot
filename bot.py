@@ -309,6 +309,16 @@ def quota_take(user_id):
     return True, ""
 
 
+def quota_refund(user_id):
+    """A failed download costs the user nothing."""
+    with USAGE_LOCK:
+        rec = USAGE.get(user_id)
+        if rec and int(rec.get("count") or 0) > 0:
+            rec["count"] -= 1
+        if HOURLY["count"] > 0:
+            HOURLY["count"] -= 1
+
+
 def quota_left(user_id):
     with USAGE_LOCK:
         rec = USAGE.get(user_id) or {}
@@ -847,6 +857,9 @@ def error_text(exc):
                 "لو يوتيوب، فهو مش مدعوم حاليًا.")
     if "private" in err.lower() or "login" in err.lower():
         return "الفيديو ده خاص أو محتاج تسجيل دخول، فمش قادر أوصله."
+    if "429" in err or "too many requests" in err.lower():
+        return ("الموقع رافض الطلبات دلوقتي (حد الطلبات من السيرفر). "
+                "جرّب تاني بعد ربع ساعة — مش عيب في اللينك.")
     if "tiktok resolve failed" in err.lower():
         return "تيك توك رافض اللينك ده دلوقتي. جرّب تاني بعد شوية."
     return "مش عارف أنزّل اللينك ده. تأكيد إنه شغال ومش خاص، وابعتلي تاني."
@@ -1043,6 +1056,7 @@ def process(chat_id, message_id, url, user_id=0):
                 except Exception:
                     pass
         except Exception as exc:  # noqa: BLE001 - the user gets a plain answer
+            quota_refund(user_id)
             if str(exc) != "youtube not supported":
                 traceback.print_exc()
             text = error_text(exc)
