@@ -501,13 +501,16 @@ def tiktok_resolve(url):
             continue
         TIKTOK_STRATEGY = name
         print(f"tikwm ok via {name}", flush=True)
-        return play, (data.get("title") or "tiktok").strip()[:80]
+        size = data.get("hd_size") or data.get("size") or 0
+        return {"play": play, "title": (data.get("title") or "tiktok").strip()[:80],
+                "duration": data.get("duration") or 0, "size": int(size or 0)}
     print("tikwm gave up:", last, flush=True)
     raise RuntimeError("tiktok resolve failed")
 
 
 def tiktok_download(url, workdir):
-    play, title = tiktok_resolve(url)
+    meta = tiktok_resolve(url)
+    play, title = meta["play"], meta["title"]
     os.makedirs(workdir, exist_ok=True)
     safe = re.sub(r"[^\w\u0600-\u06FF.-]+", "_", title)[:60] or "tiktok"
     path = os.path.join(workdir, f"{safe}.mp4")
@@ -661,6 +664,133 @@ def error_text(exc):
     return "مش عارف أنزّل اللينك ده. تأكيد إنه شغال ومش خاص، وابعتلي تاني."
 
 
+# ---------------------------------------------------------------- metadata first
+PENDING = {}
+PEND_SEQ = [0]
+
+
+def pending_add(url):
+    PEND_SEQ[0] += 1
+    pid = str(PEND_SEQ[0])
+    PENDING[pid] = {"url": url, "ts": time.time()}
+    for key in [k for k, v in PENDING.items() if time.time() - v["ts"] > 3600]:
+        PENDING.pop(key, None)
+    return pid
+
+
+def meta_of(url):
+    """Title, duration and expected size, without downloading the video."""
+    if "tiktok.com" in url.lower() and TIKTOK_FALLBACK:
+        try:
+            m = tiktok_resolve(url)
+            return {"title": m["title"], "duration": m["duration"],
+                    "size": m["size"], "source": source_of(url)}
+        except Exception as exc:  # noqa: BLE001 - fall through to yt-dlp
+            print(f"meta via tikwm failed ({exc}); trying yt-dlp", flush=True)
+    info = probe(url)
+    _selector, est = choose_format(info)
+    return {"title": (info.get("title") or "").strip(),
+            "duration": info.get("duration") or 0,
+            "size": est, "source": source_of(url)}
+
+
+def clock(seconds):
+    try:
+        seconds = int(seconds or 0)
+    except (TypeError, ValueError):
+        return ""
+    if seconds <= 0:
+        return ""
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def meta_text(meta):
+    lines = ["🎬 " + (meta.get("title") or "فيديو")]
+    bits = []
+    dur = clock(meta.get("duration"))
+    if dur:
+        bits.append("⏱️ المدة: " + dur)
+    size = meta.get("size") or 0
+    if size:
+        bits.append("📦 الحجم: " + human(size))
+    if bits:
+        lines.append(" · ".join(bits))
+    if size and size > CAP_BYTES:
+        lines.append("")
+        lines.append(f"الحجم أكبر من حد تليجرام للبوت (٥٠ ميجا)، فمش هينفع أبعته كملف.")
+    else:
+        lines.append("")
+        lines.append("دوس «نزّل» وأنا أنزّله وأبعتهولك.")
+    return "\n".join(lines)
+
+
+def offer(chat_id, message_id, url):
+    """Show what the video is, and wait for a tap before downloading anything."""
+    status = say(chat_id, "بجيب معلومات الفيديو…", reply_to=message_id)
+    status_id = (status.get("result") or {}).get("message_id")
+    try:
+        meta = meta_of(url)
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        text = error_text(exc)
+        if status_id:
+            edit(chat_id, status_id, text)
+        else:
+            say(chat_id, text)
+        return
+    pid = pending_add(url)
+    too_big = bool(meta.get("size")) and meta["size"] > CAP_BYTES
+    rows = [] if too_big else [[{"text": "⬇️ نزّل", "callback_data": f"dl:{pid}"},
+                                {"text": "✖️ إلغاء", "callback_data": f"no:{pid}"}]]
+    if too_big:
+        rows = [[{"text": "✖️ تمام", "callback_data": f"no:{pid}"}]]
+    markup = {"inline_keyboard": rows}
+    text = meta_text(meta)
+    if status_id:
+        res = api("editMessageText", chat_id=chat_id, message_id=status_id, text=text,
+                  disable_web_page_preview="true", reply_markup=json.dumps(markup))
+        if not res.get("ok"):
+            say(chat_id, text)
+            api("sendMessage", chat_id=chat_id, text="⬇️", reply_markup=json.dumps(markup))
+    else:
+        api("sendMessage", chat_id=chat_id, text=text,
+            disable_web_page_preview="true", reply_markup=json.dumps(markup))
+
+
+def handle_callback(cb):
+    cb_id = cb.get("id")
+    data = cb.get("data") or ""
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    user_id = (cb.get("from") or {}).get("id")
+    action, _, pid = data.partition(":")
+    item = PENDING.pop(pid, None)
+    if cb_id:
+        api("answerCallbackQuery", callback_query_id=cb_id)
+    if not chat_id or not user_id:
+        return
+    if not is_allowed(user_id):
+        say(chat_id, "البوت ده شخصي.")
+        return
+    if not item:
+        say(chat_id, "الطلب ده انتهى (السيرفر اتعمل له restart). ابعت اللينك تاني وأنا أعرضه.")
+        return
+    if action == "no":
+        if message_id:
+            api("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id,
+                reply_markup=json.dumps({"inline_keyboard": []}))
+            api("editMessageText", chat_id=chat_id, message_id=message_id,
+                text="تمام، ألغيت.", disable_web_page_preview="true")
+        return
+    if action == "dl":
+        if message_id:
+            api("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id,
+                reply_markup=json.dumps({"inline_keyboard": []}))
+        threading.Thread(target=process, args=(chat_id, message_id, item["url"]),
+                         daemon=True).start()
+
+
 # ---------------------------------------------------------------- jobs
 def process(chat_id, message_id, url):
     with JOB_LOCK:  # one download at a time keeps a small host alive
@@ -744,6 +874,9 @@ def resend(chat_id, message_id, entry):
 
 # ---------------------------------------------------------------- updates
 def handle_update(update):
+    if update.get("callback_query"):
+        handle_callback(update["callback_query"])
+        return
     msg = update.get("message") or update.get("edited_message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = (msg.get("from") or {}).get("id")
@@ -793,7 +926,7 @@ def handle_update(update):
 
     url = found.group(0).rstrip(").,]")
     print(f"link from {user_id} chat {chat_id}: {url}", flush=True)
-    threading.Thread(target=process, args=(chat_id, message_id, url), daemon=True).start()
+    threading.Thread(target=offer, args=(chat_id, message_id, url), daemon=True).start()
 
 
 def run_polling():
@@ -803,7 +936,7 @@ def run_polling():
     while True:
         try:
             res = api("getUpdates", _timeout=70, offset=offset, timeout=50,
-                      allowed_updates=json.dumps(["message"]))
+                      allowed_updates=json.dumps(["message", "callback_query"]))
             if not res.get("ok"):
                 time.sleep(5)
                 continue
@@ -876,7 +1009,8 @@ def run_webhook():
 
     if WEBHOOK_URL:
         res = api("setWebhook", url=f"{WEBHOOK_URL}{path}", secret_token=SECRET,
-                  allowed_updates=json.dumps(["message"]), drop_pending_updates="false")
+                  allowed_updates=json.dumps(["message", "callback_query"]),
+                  drop_pending_updates="false")
         print("setWebhook:", res.get("ok"), res.get("description", ""), flush=True)
     print(f"webhook server on :{port}{path}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
