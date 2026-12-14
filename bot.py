@@ -769,9 +769,13 @@ def offer(chat_id, message_id, url):
     markup = {"inline_keyboard": rows}
     thumb = meta.get("thumb") or ""
     if thumb:
-        res = api("sendPhoto", chat_id=chat_id, photo=thumb,
-                  caption=caption_text(meta)[:1000], reply_markup=json.dumps(markup),
-                  reply_to_message_id=message_id or 0)
+        params = {"chat_id": chat_id, "photo": thumb,
+                  "caption": caption_text(meta)[:1000],
+                  "reply_markup": json.dumps(markup)}
+        res = api("sendPhoto", reply_to_message_id=message_id or 0, **params) if message_id else {"ok": False}
+        if not res.get("ok"):
+            # a reply target that no longer exists must not cost us the picture
+            res = api("sendPhoto", **params)
         if res.get("ok"):
             if status_id:
                 api("deleteMessage", chat_id=chat_id, message_id=status_id)
