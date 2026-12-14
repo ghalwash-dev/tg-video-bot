@@ -188,6 +188,23 @@ def find_cover(workdir):
     return ""
 
 
+def frame_cover(video_path, workdir):
+    """When a site gives us no thumbnail, take a frame from the video itself."""
+    if not have_ffmpeg() or not os.path.exists(video_path):
+        return ""
+    out = os.path.join(workdir, "cover_src.jpg")
+    for at in ("1", "0", "3"):
+        try:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", at,
+                            "-i", video_path, "-frames:v", "1", "-q:v", "3", out],
+                           capture_output=True, timeout=90)
+        except subprocess.SubprocessError:
+            continue
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            return out
+    return ""
+
+
 def make_cover(src, workdir):
     """One small JPEG Telegram accepts as the video's own thumbnail."""
     if not src or not os.path.exists(src) or not have_ffmpeg():
@@ -1016,7 +1033,8 @@ def process(chat_id, message_id, url, user_id=0):
                 raise SizeError(size)
             if size < 1024:
                 raise RuntimeError("empty file")
-            cover = make_cover(find_cover(workdir), workdir)
+            src = find_cover(workdir) or frame_cover(path, workdir)
+            cover = make_cover(src, workdir)
             embed_cover(path, cover)
             deliver(chat_id, path, title, url, source_of(url), cover, user_id)
             if status_id:
@@ -1065,7 +1083,8 @@ def resend(chat_id, message_id, entry):
             size = os.path.getsize(path)
             if size > TG_LIMIT:
                 raise SizeError(size)
-            cover = make_cover(find_cover(workdir), workdir)
+            src = find_cover(workdir) or frame_cover(path, workdir)
+            cover = make_cover(src, workdir)
             embed_cover(path, cover)
             deliver(chat_id, path, title or entry.get("title") or "", url,
                     source_of(url), cover, entry.get("user") or 0)
