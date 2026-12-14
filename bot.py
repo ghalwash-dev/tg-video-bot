@@ -503,7 +503,8 @@ def tiktok_resolve(url):
         print(f"tikwm ok via {name}", flush=True)
         size = data.get("hd_size") or data.get("size") or 0
         return {"play": play, "title": (data.get("title") or "tiktok").strip()[:80],
-                "duration": data.get("duration") or 0, "size": int(size or 0)}
+                "duration": data.get("duration") or 0, "size": int(size or 0),
+                "thumb": data.get("cover") or data.get("origin_cover") or ""}
     print("tikwm gave up:", last, flush=True)
     raise RuntimeError("tiktok resolve failed")
 
@@ -684,14 +685,19 @@ def meta_of(url):
         try:
             m = tiktok_resolve(url)
             return {"title": m["title"], "duration": m["duration"],
-                    "size": m["size"], "source": source_of(url)}
+                    "size": m["size"], "thumb": m.get("thumb") or "",
+                    "source": source_of(url)}
         except Exception as exc:  # noqa: BLE001 - fall through to yt-dlp
             print(f"meta via tikwm failed ({exc}); trying yt-dlp", flush=True)
     info = probe(url)
     _selector, est = choose_format(info)
+    thumb = info.get("thumbnail") or ""
+    if not thumb:
+        thumbs = info.get("thumbnails") or []
+        thumb = (thumbs[-1] or {}).get("url") if thumbs else ""
     return {"title": (info.get("title") or "").strip(),
             "duration": info.get("duration") or 0,
-            "size": est, "source": source_of(url)}
+            "size": est, "thumb": thumb or "", "source": source_of(url)}
 
 
 def clock(seconds):
@@ -724,6 +730,22 @@ def meta_text(meta):
     return "\n".join(lines)
 
 
+def caption_text(meta):
+    lines = [meta.get("title") or "فيديو"]
+    bits = []
+    dur = clock(meta.get("duration"))
+    if dur:
+        bits.append("⏱️ " + dur)
+    size = meta.get("size") or 0
+    if size:
+        bits.append("📦 " + human(size))
+    if bits:
+        lines.append(" · ".join(bits))
+    if size and size > CAP_BYTES:
+        lines.append(f"أكبر من حد تليجرام للبوت (٥٠ ميجا) — مش هينفع أبعته كملف.")
+    return "\n".join(lines)
+
+
 def offer(chat_id, message_id, url):
     """Show what the video is, and wait for a tap before downloading anything."""
     status = say(chat_id, "بجيب معلومات الفيديو…", reply_to=message_id)
@@ -740,11 +762,21 @@ def offer(chat_id, message_id, url):
         return
     pid = pending_add(url)
     too_big = bool(meta.get("size")) and meta["size"] > CAP_BYTES
-    rows = [] if too_big else [[{"text": "⬇️ نزّل", "callback_data": f"dl:{pid}"},
-                                {"text": "✖️ إلغاء", "callback_data": f"no:{pid}"}]]
+    rows = [[{"text": "⬇️ نزّل", "callback_data": f"dl:{pid}"},
+             {"text": "✖️ إلغاء", "callback_data": f"no:{pid}"}]]
     if too_big:
         rows = [[{"text": "✖️ تمام", "callback_data": f"no:{pid}"}]]
     markup = {"inline_keyboard": rows}
+    thumb = meta.get("thumb") or ""
+    if thumb:
+        res = api("sendPhoto", chat_id=chat_id, photo=thumb,
+                  caption=caption_text(meta)[:1000], reply_markup=json.dumps(markup),
+                  reply_to_message_id=message_id or 0)
+        if res.get("ok"):
+            if status_id:
+                api("deleteMessage", chat_id=chat_id, message_id=status_id)
+            return
+        print("sendPhoto failed:", res.get("description"), flush=True)
     text = meta_text(meta)
     if status_id:
         res = api("editMessageText", chat_id=chat_id, message_id=status_id, text=text,
