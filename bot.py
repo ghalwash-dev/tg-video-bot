@@ -197,7 +197,7 @@ def hist_text():
         return ("مفيش تحميلات لسه. ابعتلي أول لينك وأنا أبدأ أسجّلهم هنا.")
     lines = ["آخر التحميلات:"]
     for e in reversed(items):
-        when = time.strftime("%d/%m %H:%M", time.localtime(e.get("ts") or 0))
+        when = cairo_time(e.get("ts") or 0).strftime("%d/%m %H:%M")
         title = (e.get("title") or "").strip() or e.get("url") or "فيديو"
         if len(title) > 45:
             title = title[:45] + "…"
@@ -561,6 +561,27 @@ def diag(url):
 # ---------------------------------------------------------------- helpers
 def human(nbytes):
     return f"{nbytes / 1048576:.1f} ميجا"
+
+
+def cairo_time(ts):
+    """The host runs in UTC; show history times in Egypt's clock.
+    Egypt is UTC+2, plus DST from the last Friday of April to the last Thursday of October."""
+    import calendar
+    import datetime as dt
+    t = dt.datetime.utcfromtimestamp(ts or 0)
+    y = t.year
+
+    def last_weekday(year, month, weekday):
+        last = calendar.monthrange(year, month)[1]
+        d = dt.date(year, month, last)
+        while d.weekday() != weekday:
+            d -= dt.timedelta(days=1)
+        return d
+
+    start = dt.datetime.combine(last_weekday(y, 4, 4), dt.time(0, 0))   # last Friday of April
+    end = dt.datetime.combine(last_weekday(y, 10, 3), dt.time(21, 0))   # last Thursday 24:00
+    offset = 3 if start <= t < end else 2
+    return t + dt.timedelta(hours=offset)
 
 
 def source_of(url):
