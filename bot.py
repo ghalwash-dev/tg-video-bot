@@ -428,36 +428,80 @@ def download(url, workdir, selector):
 TIKWM_HOSTS = ("https://www.tikwm.com/api/", "https://tikwm.com/api/")
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+TIKTOK_STRATEGY = ""
+
+
+def _json_body(text):
+    """Parse JSON that may be wrapped in text (the jina proxy adds a header block)."""
+    text = text or ""
+    i = text.find("{")
+    if i < 0:
+        return None
+    try:
+        return json.loads(text[i:])
+    except ValueError:
+        return None
+
+
+def _tikwm_direct(host, url):
+    r = requests.get(host, params={"url": url, "hd": "1"},
+                     headers={"User-Agent": BROWSER_UA,
+                              "Accept": "application/json, text/plain, */*",
+                              "Referer": "https://www.tikwm.com/"}, timeout=45)
+    payload = _json_body(r.text)
+    if not payload:
+        raise RuntimeError(f"http {r.status_code} body {(r.text or '')[:100]!r}")
+    return payload
+
+
+def _tikwm_cffi(host, url):
+    """Cloudflare fingerprints the TLS handshake, so a plain requests call gets 403
+    from a datacenter IP. curl_cffi repeats a real Chrome handshake instead."""
+    from curl_cffi import requests as creq
+    r = creq.get(host, params={"url": url, "hd": "1"}, impersonate="chrome",
+                 headers={"Referer": "https://www.tikwm.com/"}, timeout=45)
+    payload = _json_body(r.text)
+    if not payload:
+        raise RuntimeError(f"http {r.status_code} body {(r.text or '')[:100]!r}")
+    return payload
+
+
+def _tikwm_jina(host, url):
+    """Last resort: let a public reader fetch the API from its own IP."""
+    target = f"{host}?url={url}&hd=1"
+    r = requests.get("https://r.jina.ai/" + target, timeout=90,
+                     headers={"User-Agent": BROWSER_UA, "Accept": "text/plain"})
+    payload = _json_body(r.text)
+    if not payload:
+        raise RuntimeError(f"jina http {r.status_code} body {(r.text or '')[:100]!r}")
+    return payload
 
 
 def tiktok_resolve(url):
     """TikTok blocks datacenter IPs; resolve the play URL through a public resolver."""
-    last = "no response"
+    global TIKTOK_STRATEGY
+    last = "no attempt"
+    attempts = []
     for host in TIKWM_HOSTS:
-        for attempt in (1, 2):
-            try:
-                r = requests.get(host, params={"url": url, "hd": "1"},
-                                 headers={"User-Agent": BROWSER_UA,
-                                          "Accept": "application/json, text/plain, */*",
-                                          "Referer": "https://www.tikwm.com/"},
-                                 timeout=45)
-                body = r.text or ""
-                if r.status_code != 200 or not body.lstrip().startswith("{"):
-                    last = f"{host} http {r.status_code} body {body[:120]!r}"
-                    time.sleep(2)
-                    continue
-                payload = r.json()
-                data = payload.get("data") or {}
-                play = data.get("hdplay") or data.get("play")
-                if not play:
-                    last = f"{host} no play url ({str(payload.get('msg'))[:80]})"
-                    time.sleep(2)
-                    continue
-                title = (data.get("title") or "tiktok").strip()[:80]
-                return play, title
-            except Exception as exc:  # noqa: BLE001
-                last = f"{host} {exc}"
-                time.sleep(2)
+        attempts.append((f"cffi {host}", lambda h=host: _tikwm_cffi(h, url)))
+        attempts.append((f"direct {host}", lambda h=host: _tikwm_direct(h, url)))
+        attempts.append((f"jina {host}", lambda h=host: _tikwm_jina(h, url)))
+    for name, call in attempts:
+        try:
+            payload = call()
+        except Exception as exc:  # noqa: BLE001
+            last = f"{name}: {exc}"
+            print(f"tikwm {name} failed: {exc}", flush=True)
+            continue
+        data = payload.get("data") or {}
+        play = data.get("hdplay") or data.get("play")
+        if not play:
+            last = f"{name}: no play url ({str(payload.get('msg'))[:80]})"
+            print(f"tikwm {name} gave no play url", flush=True)
+            continue
+        TIKTOK_STRATEGY = name
+        print(f"tikwm ok via {name}", flush=True)
+        return play, (data.get("title") or "tiktok").strip()[:80]
     print("tikwm gave up:", last, flush=True)
     raise RuntimeError("tiktok resolve failed")
 
@@ -506,6 +550,7 @@ def diag(url):
         path, title = fetch(url, workdir)
         return {"ok": True, "title": title, "bytes": os.path.getsize(path),
                 "file": os.path.basename(path), "streams": probe_codec(path),
+                "tiktok_strategy": TIKTOK_STRATEGY,
                 "elapsed_s": round(time.time() - t0, 1)}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc), "elapsed_s": round(time.time() - t0, 1)}
