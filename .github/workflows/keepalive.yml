@@ -10,4 +10,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping health endpoint
-        run: curl -fsS -m 60 -o /dev/null -w "health: %{http_code}\n" https://tg-video-bot-hdtr.onrender.com/health
+        run: |
+          curl -fsS -m 60 -o /dev/null -w 'health: %{http_code}\n' https://tg-video-bot-hdtr.onrender.com/health
