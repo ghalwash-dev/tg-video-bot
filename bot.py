@@ -425,16 +425,41 @@ def download(url, workdir, selector):
     return files[0]
 
 
+TIKWM_HOSTS = ("https://www.tikwm.com/api/", "https://tikwm.com/api/")
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
 def tiktok_resolve(url):
     """TikTok blocks datacenter IPs; resolve the play URL through a public resolver."""
-    r = requests.get("https://www.tikwm.com/api/", params={"url": url},
-                     headers={"User-Agent": "Mozilla/5.0"}, timeout=40)
-    data = r.json().get("data") or {}
-    play = data.get("hdplay") or data.get("play")
-    if not play:
-        raise RuntimeError("tiktok resolve failed")
-    title = (data.get("title") or "tiktok").strip()[:80]
-    return play, title
+    last = "no response"
+    for host in TIKWM_HOSTS:
+        for attempt in (1, 2):
+            try:
+                r = requests.get(host, params={"url": url, "hd": "1"},
+                                 headers={"User-Agent": BROWSER_UA,
+                                          "Accept": "application/json, text/plain, */*",
+                                          "Referer": "https://www.tikwm.com/"},
+                                 timeout=45)
+                body = r.text or ""
+                if r.status_code != 200 or not body.lstrip().startswith("{"):
+                    last = f"{host} http {r.status_code} body {body[:120]!r}"
+                    time.sleep(2)
+                    continue
+                payload = r.json()
+                data = payload.get("data") or {}
+                play = data.get("hdplay") or data.get("play")
+                if not play:
+                    last = f"{host} no play url ({str(payload.get('msg'))[:80]})"
+                    time.sleep(2)
+                    continue
+                title = (data.get("title") or "tiktok").strip()[:80]
+                return play, title
+            except Exception as exc:  # noqa: BLE001
+                last = f"{host} {exc}"
+                time.sleep(2)
+    print("tikwm gave up:", last, flush=True)
+    raise RuntimeError("tiktok resolve failed")
 
 
 def tiktok_download(url, workdir):
@@ -456,6 +481,36 @@ def tiktok_download(url, workdir):
                     raise RuntimeError("too_big")
                 fh.write(chunk)
     return path, title
+
+
+# ---------------------------------------------------------------- diagnostics
+def probe_codec(path):
+    """ffprobe codec names, so a wrong container/codec is visible in /diag."""
+    try:
+        p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=codec_name,width,height",
+                            "-of", "json", path],
+                           capture_output=True, text=True, timeout=60)
+        return json.loads(p.stdout or "{}").get("streams") or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def diag(url):
+    """Run the real download path and report what happened, without messaging anyone."""
+    workdir = os.path.join(WORK_DIR, "diag")
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir, exist_ok=True)
+    t0 = time.time()
+    try:
+        path, title = fetch(url, workdir)
+        return {"ok": True, "title": title, "bytes": os.path.getsize(path),
+                "file": os.path.basename(path), "streams": probe_codec(path),
+                "elapsed_s": round(time.time() - t0, 1)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc), "elapsed_s": round(time.time() - t0, 1)}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- helpers
@@ -727,6 +782,17 @@ def run_webhook():
                 print("handler error:", exc, flush=True)
 
         def do_GET(self):  # noqa: N802
+            diag_path = f"/diag/{SECRET}"
+            if self.path.startswith(diag_path + "?"):
+                from urllib.parse import parse_qs, urlparse
+                target = (parse_qs(urlparse(self.path).query).get("url") or [""])[0]
+                if not target.startswith("http"):
+                    self._text(json.dumps({"ok": False, "error": "need ?url="}), 400,
+                               "application/json")
+                    return
+                self._text(json.dumps(diag(target), ensure_ascii=False), 200,
+                           "application/json")
+                return
             if self.path.split("?")[0] in ("/health", "/healthz", "/"):
                 self._text(json.dumps({
                     "ok": True,
