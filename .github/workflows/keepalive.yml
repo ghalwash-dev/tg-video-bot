@@ -1,0 +1,40 @@
+name: keepalive
+
+# Keeps the free Render instance of @Mhammedo_Bot awake, and if it already
+# fell asleep, pokes it every 3 s for up to 100 s so Render can finish booting.
+# A single request is not enough: Render answers the first one with its
+# "Application loading" page in ~1.5 s and drops the boot when the client goes.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wake and verify /health
+        run: |
+          set -u
+          URL="https://tg-video-bot-hdtr.onrender.com/health"
+          end=$((SECONDS + 100))
+          last="none"
+          while [ "$SECONDS" -lt "$end" ]; do
+            body=$(curl -sS -m 8 "$URL" 2>/dev/null || true)
+            case "$body" in
+              *'"ok": true'*)
+                printf '%s\n' "$body"
+                exit 0
+                ;;
+            esac
+            last=$(printf '%s' "$body" | head -c 80)
+            sleep 3
+          done
+          echo "no healthy /health within 100s. last body: $last"
+          exit 1
